@@ -6,6 +6,39 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+
+# === PLUS ACE PRE-FLIGHT (abort before changing anything) ===
+echo "Running pre-flight checks..."
+FB=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+BPP=$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
+if [ "$FB" != "480,272" ] || [ "$BPP" != "32" ]; then
+  echo "ERROR: framebuffer is '$FB' @ ${BPP}bpp, expected 480,272 @ 32bpp."
+  echo "This adaptation targets the SV06 Plus Ace stock panel. Aborting."
+  exit 1
+fi
+if ! grep -q "Goodix" /proc/bus/input/devices; then
+  echo "ERROR: Goodix touch controller not found. Aborting."
+  exit 1
+fi
+FREE_MB=$(df -m / | awk 'NR==2 {print $4}')
+if [ "$FREE_MB" -lt 800 ]; then
+  echo "ERROR: only ${FREE_MB}MB free on /, need >= 800MB. Aborting."
+  exit 1
+fi
+PRINT_STATE=$(curl -s -m 5 "http://localhost:7125/printer/objects/query?print_stats" | grep -o '"state": *"[a-z]*"' | head -1)
+case "$PRINT_STATE" in
+  *printing*|*paused*)
+    echo "ERROR: a print is active ($PRINT_STATE). This installer reboots the system. Aborting."
+    exit 1;;
+esac
+if ! apt-get update -y; then
+  echo "ERROR: apt-get update failed. If it mentions bullseye-backports, comment out"
+  echo "the backports lines in /etc/apt/sources.list (dead suite on vendor mirrors)."
+  exit 1
+fi
+echo "Pre-flight OK: panel 480x272@32, Goodix touch, ${FREE_MB}MB free, apt healthy."
+# ============================================================
+
 # === CONFIGURATION ===
 USER_HOME="/home/sovol"
 USER_NAME="sovol"
@@ -13,13 +46,13 @@ KS_DIR="${USER_HOME}/KlipperScreen"
 MKS_CLIENT_PATH="${USER_HOME}/printer_data/build/mksclient"
 
 echo "============================================="
-echo "   KLIPPERSCREEN INSTALLER (SOVOL SV06 ACE)"
+echo "   KLIPPERSCREEN INSTALLER (SOVOL SV06 PLUS ACE)"
+echo "   Plus-Ace adaptation: no network changes, service-level UI switch"
 echo "                  by Rybak27"
 echo "============================================="
 
 # 1. Update and Unhold Packages
-echo "[1/10] Updating repositories and unholding packages..."
-apt-get update -y
+echo "[1/10] Unholding vendor-pinned X packages..."
 apt-mark unhold xserver-common xserver-xorg-core xserver-xorg-legacy 2>/dev/null
 
 # 2. Install Dependencies
@@ -237,10 +270,12 @@ chown $USER_NAME:$USER_NAME $KS_DIR/scripts/launch_KlipperScreen.sh
 chown $USER_NAME:$USER_NAME $KS_DIR/scripts/touch_bridge.py
 
 # 6. Disable Stock MKS Client
-echo "[6/10] Disabling stock MKS Client..."
-if [ -f "$MKS_CLIENT_PATH" ]; then
-    sudo chmod -x "$MKS_CLIENT_PATH"
-fi
+echo "[6/10] Disabling stock UI service (makerbase-client)..."
+# The vendor unit has Restart=always, so chmod-ing the binary would just
+# create a respawn loop. Its start.sh also purges ARM toolchains at every
+# boot; disabling the service stops that too. Binary stays untouched for
+# easy revert.
+systemctl disable --now makerbase-client 2>/dev/null || true
 
 echo "[7/10] Patching KlipperScreen service..."
 SERVICE_FILE="/etc/systemd/system/KlipperScreen.service"
@@ -262,39 +297,15 @@ fi
 echo "[8/10] Enabling KlipperScreen service..."
 sudo systemctl enable KlipperScreen
 
-# 9. Network Configuration
-echo "[9/10] Installing and configuring Network Manager..."
-cat /dev/zero > /dev/fb
-sudo apt install network-manager -y
-
-# Masking wpa_supplicant specifically for wlan0
-sudo systemctl mask wpa_supplicant@wlan0
-
-# Truncating global config
-sudo truncate -s 0 /etc/wpa_supplicant/wpa_supplicant.conf
-
-# Stopping legacy DHCP
-sudo systemctl stop dhcpcd 2>/dev/null
-sudo systemctl disable dhcpcd 2>/dev/null
-
-# Backup legacy interfaces
-if [ -f /etc/network/interfaces ]; then
-    sudo mv /etc/network/interfaces /etc/network/interfaces.bak
-fi
-
-# Backup legacy wpa config for wlan0
-if [ -f /etc/wpa_supplicant/wpa_supplicant-wlan0.conf ]; then
-    sudo mv /etc/wpa_supplicant/wpa_supplicant-wlan0.conf /etc/wpa_supplicant/wpa_supplicant-wlan0.conf.bak
-fi
-
-# Allow NetworkManager to manage all devices
-mkdir -p /etc/NetworkManager/conf.d
-echo -e "[keyfile]\nunmanaged-devices=none" > /etc/NetworkManager/conf.d/10-globally-managed-devices.conf
-sudo systemctl enable NetworkManager
+# 9. Network: deliberately untouched
+echo "[9/10] Network configuration left untouched (vendor makerbase-wlan0 manages Wi-Fi)."
+# The upstream installer migrates to NetworkManager here. On the Plus Ace the
+# vendor Wi-Fi stack (makerbase-wlan0.service) works and the machine is often
+# administered over that Wi-Fi - replacing it mid-install risks cutting the
+# connection. Wi-Fi setup stays available via Mainsail/SSH.
 
 # 10. Finalize
 echo "[10/10] Rebooting..."
 echo "Installation complete. System will reboot in 2 seconds."
 sleep 2
-cat /dev/random > /dev/fb
 sudo reboot now
