@@ -1,64 +1,34 @@
 #!/bin/bash
+# Switch stock UI -> KlipperScreen (SV06 Plus Ace adaptation:
+# service-level toggle, no network changes, print-safety guard)
 
 if [ "$EUID" -ne 0 ]; then
-  echo "ERROR: This script must be run as root."
-  echo "Please run using: sudo ./switch_sd.sh"
+  echo "ERROR: run as root: sudo ./switch_ks.sh"
   exit 1
 fi
 
-# === CONFIGURATION ===
-USER_HOME="/home/sovol"
-MKS_CLIENT_PATH="${USER_HOME}/printer_data/build/mksclient"
-
 echo "============================================="
-echo "   SWITCH TO KLIPPERSCREEN (TOGGLE MODE)"
-echo "   Disabling Stock UI -> Enabling KS"
+echo "   SWITCH TO KLIPPERSCREEN (SV06 PLUS ACE)"
 echo "============================================="
 
-# 1. Disable Stock UI (MKS Client)
-echo "[1/4] Disabling stock MKS Client..."
-if [ -f "$MKS_CLIENT_PATH" ]; then
-    chmod -x "$MKS_CLIENT_PATH"
-    killall mksclient 2>/dev/null
-    echo "mksclient disabled."
-else
-    echo "Warning: mksclient binary not found."
-fi
+# 0. Refuse while printing (this script reboots the SoC)
+PRINT_STATE=$(curl -s -m 5 "http://localhost:7125/printer/objects/query?print_stats" | grep -o '"state": *"[a-z]*"' | head -1)
+case "$PRINT_STATE" in
+  *printing*|*paused*)
+    echo "ERROR: a print is active ($PRINT_STATE). Refusing to switch/reboot."
+    exit 1;;
+esac
 
-# 2. Switch Network to NetworkManager
-# We need to hide legacy configs again so NM can manage the device
-echo "[2/4] Switching networking to NetworkManager..."
+# 1. Disable stock UI service (Restart=always would respawn mksclient)
+echo "[1/3] Disabling makerbase-client..."
+systemctl disable --now makerbase-client 2>/dev/null || true
 
-# Stop legacy services
-systemctl stop dhcpcd 2>/dev/null
-systemctl disable dhcpcd 2>/dev/null
-systemctl mask wpa_supplicant@wlan0 2>/dev/null
-
-# Backup legacy interfaces (if they exist)
-if [ -f /etc/network/interfaces ]; then
-    mv /etc/network/interfaces /etc/network/interfaces.bak
-    echo "Hidden legacy interfaces config."
-fi
-
-# Backup legacy wpa config
-if [ -f /etc/wpa_supplicant/wpa_supplicant-wlan0.conf ]; then
-    mv /etc/wpa_supplicant/wpa_supplicant-wlan0.conf /etc/wpa_supplicant/wpa_supplicant-wlan0.conf.bak
-    echo "Hidden legacy wpa_supplicant config."
-fi
-
-# Enable NetworkManager
-systemctl unmask NetworkManager 2>/dev/null
-systemctl enable NetworkManager
-systemctl restart NetworkManager
-
-# 3. Enable KlipperScreen
-echo "[3/4] Enabling KlipperScreen service..."
+# 2. Enable KlipperScreen
+echo "[2/3] Enabling KlipperScreen..."
 systemctl unmask KlipperScreen 2>/dev/null
 systemctl enable KlipperScreen
 
-# 4. Reboot
-echo "[4/4] Rebooting..."
-echo "System will reboot in 3 seconds. KlipperScreen should appear."
+# 3. Reboot
+echo "[3/3] Rebooting in 3 seconds; KlipperScreen should appear."
 sleep 3
-dd if=/dev/zero of=/dev/fb0
-reboot -f
+reboot
